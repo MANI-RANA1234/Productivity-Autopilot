@@ -4,15 +4,17 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.productivityautopilot.model.FocusSession
 import com.example.productivityautopilot.model.Task
+import com.example.productivityautopilot.notification.FocusAlarmSoundManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -20,8 +22,11 @@ fun SessionCompleteScreen(
     session: FocusSession,
     task: Task?,
     onSave: () -> Unit,
-    onDiscard: () -> Unit
+    onDiscard: () -> Unit,
+    onStopAlarm: () -> Unit = {}
 ) {
+    var isRingtonePlaying by remember { mutableStateOf(FocusAlarmSoundManager.isPlaying) }
+
     val estimated = session.estimatedDurationMinutes
     val actual = session.actualDurationMinutes
     val diff = actual - estimated
@@ -29,6 +34,12 @@ fun SessionCompleteScreen(
         diff == 0 -> "Exact match to estimate"
         diff > 0 -> "$diff min over estimate"
         else -> "${-diff} min under estimate"
+    }
+
+    val displayTitle = if (session.taskId == "STANDALONE_POMODORO") {
+        "General: Quick Focus (Pomodoro)"
+    } else {
+        task?.let { "${it.subject}: ${it.title}" } ?: "Focus Session"
     }
 
     Scaffold(
@@ -60,6 +71,26 @@ fun SessionCompleteScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Spacer(modifier = Modifier.height(16.dp))
+
+                if (isRingtonePlaying) {
+                    Button(
+                        onClick = {
+                            onStopAlarm()
+                            isRingtonePlaying = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) {
+                        Icon(imageVector = Icons.AutoMirrored.Filled.VolumeOff, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Stop Alarm Sound", fontWeight = FontWeight.Bold)
+                    }
+                }
+
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
                     contentDescription = null,
@@ -72,19 +103,18 @@ fun SessionCompleteScreen(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                if (task != null) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = "${task.subject}: ${task.title}",
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                    }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = displayTitle,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))

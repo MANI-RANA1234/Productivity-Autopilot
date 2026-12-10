@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -27,13 +29,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.productivityautopilot.data.export.BackupRestoreManager
 import com.example.productivityautopilot.notification.AppTheme
+import com.example.productivityautopilot.notification.FocusAlarmSoundManager
 import com.example.productivityautopilot.notification.NotificationHelper
 import com.example.productivityautopilot.notification.SettingsManager
 import com.example.productivityautopilot.ui.screens.*
 import com.example.productivityautopilot.ui.theme.ProductivityAutopilotTheme
 import com.example.productivityautopilot.viewmodel.FocusViewModel
+import com.example.productivityautopilot.viewmodel.HabitsViewModel
 import com.example.productivityautopilot.viewmodel.TimerState
+import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,10 +93,60 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun ProductivityAutopilotApp(
-    currentTheme: AppTheme = AppTheme.MIDNIGHT,
+    currentTheme: AppTheme = AppTheme.SYSTEM_DEFAULT,
     onThemeChanged: (AppTheme) -> Unit = {},
-    focusViewModel: FocusViewModel = viewModel()
+    focusViewModel: FocusViewModel = viewModel(),
+    habitsViewModel: HabitsViewModel = viewModel()
 ) {
+    val context = LocalContext.current
+    val settingsManager = remember { SettingsManager(context) }
+    val todayStr = remember { LocalDate.now().toString() }
+    val coroutineScope = rememberCoroutineScope()
+
+    var showDailySleepPopup by remember { mutableStateOf(false) }
+    var editSleepForDate by remember { mutableStateOf<String?>(null) }
+
+    // SAF Launchers for Backup & Restore
+    val backupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val success = BackupRestoreManager.exportBackupToUri(context, uri)
+                Toast.makeText(
+                    context,
+                    if (success) "Backup exported successfully!" else "Failed to export backup.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    val restoreLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val result = BackupRestoreManager.restoreBackupFromUri(context, uri)
+                result.onSuccess {
+                    Toast.makeText(context, "Backup restored successfully!", Toast.LENGTH_SHORT).show()
+                    onThemeChanged(settingsManager.appTheme)
+                }.onFailure { ex ->
+                    Toast.makeText(context, "Restore failed: ${ex.localizedMessage}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // Sync persistent timer & pending completion state on launch / resume
+    LaunchedEffect(Unit) {
+        focusViewModel.checkPendingCompletionState(context)
+
+        if (settingsManager.lastSleepPromptDate != todayStr) {
+            showDailySleepPopup = true
+        }
+    }
+
     var selectedTab by remember { mutableStateOf(NavigationTab.HOME) }
     var showTaskSelection by remember { mutableStateOf(false) }
     var showLeaveConfirmation by remember { mutableStateOf(false) }
@@ -105,8 +162,15 @@ fun ProductivityAutopilotApp(
     val bestProductivityTime by focusViewModel.bestProductivityTime.collectAsStateWithLifecycle()
     val mostProductiveDay by focusViewModel.mostProductiveDay.collectAsStateWithLifecycle()
     val subjectBreakdowns by focusViewModel.subjectBreakdowns.collectAsStateWithLifecycle()
+    val subjectDetailedBreakdowns by focusViewModel.subjectDetailedBreakdowns.collectAsStateWithLifecycle()
     val estimationAccuracy by focusViewModel.estimationAccuracy.collectAsStateWithLifecycle()
     val autopilotRecommendation by focusViewModel.autopilotRecommendation.collectAsStateWithLifecycle()
+    val standaloneSessions by focusViewModel.standaloneSessions.collectAsStateWithLifecycle()
+    val isStopwatchMode by focusViewModel.isStopwatchMode.collectAsStateWithLifecycle()
+
+    val habits by habitsViewModel.habits.collectAsStateWithLifecycle()
+    val habitCompletions by habitsViewModel.habitCompletions.collectAsStateWithLifecycle()
+    val weeklySleepRecords by habitsViewModel.weeklySleepRecords.collectAsStateWithLifecycle()
 
     val selectedTask by focusViewModel.selectedTask.collectAsStateWithLifecycle()
     val timerState by focusViewModel.timerState.collectAsStateWithLifecycle()
@@ -123,33 +187,53 @@ fun ProductivityAutopilotApp(
         showLeaveConfirmation = true
     }
 
-    // Handle Session Complete screen
+    // Handle Session Complete screen / Standalone Activity Recording
     if (draftSession != null) {
         val session = draftSession!!
-        val task = tasks.find { it.id == session.taskId }
-        SessionCompleteScreen(
-            session = session,
-            task = task,
-            onSave = {
-                focusViewModel.saveDraftSession()
-            },
-            onDiscard = {
-                focusViewModel.discardDraftSession()
-            }
-        )
+        val isStandalone = session.taskId == "STANDALONE_POMODORO"
+
+        if (isStandalone) {
+            StandaloneActivityRecordingDialog(
+                session = session,
+                onSave = { activityTitle, subject, notes ->
+                    focusViewModel.saveStandaloneActivity(context, activityTitle, subject, notes)
+                },
+                onDiscard = {
+                    focusViewModel.discardDraftSession(context)
+                },
+                onStopAlarm = {
+                    FocusAlarmSoundManager.stopAlarm()
+                }
+            )
+        } else {
+            val task = tasks.find { it.id == session.taskId }
+            SessionCompleteScreen(
+                session = session,
+                task = task,
+                onSave = {
+                    focusViewModel.saveDraftSession(context)
+                },
+                onDiscard = {
+                    focusViewModel.discardDraftSession(context)
+                },
+                onStopAlarm = {
+                    FocusAlarmSoundManager.stopAlarm()
+                }
+            )
+        }
         return
     }
 
-    // Handle Active Focus Timer screen
-    if (selectedTask != null && timerState != TimerState.IDLE) {
+    // Handle Active Focus Timer screen for task-linked sessions
+    if (selectedTask != null && selectedTask?.id != "STANDALONE_POMODORO" && timerState != TimerState.IDLE) {
         FocusTimerScreen(
             task = selectedTask!!,
             timerState = timerState,
             remainingSeconds = remainingSeconds,
             totalSeconds = totalSeconds,
-            onPause = { focusViewModel.pauseTimer() },
-            onResume = { focusViewModel.resumeTimer() },
-            onStop = { focusViewModel.stopTimerManually() }
+            onPause = { focusViewModel.pauseTimer(context) },
+            onResume = { focusViewModel.resumeTimer(context) },
+            onStop = { focusViewModel.stopTimerManually(context) }
         )
 
         if (showLeaveConfirmation) {
@@ -173,7 +257,7 @@ fun ProductivityAutopilotApp(
                     Button(
                         onClick = {
                             showLeaveConfirmation = false
-                            focusViewModel.cancelActiveSession()
+                            focusViewModel.cancelActiveSession(context)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                     ) {
@@ -221,6 +305,28 @@ fun ProductivityAutopilotApp(
                     )
                 )
                 NavigationBarItem(
+                    selected = selectedTab == NavigationTab.FOCUS,
+                    onClick = { selectedTab = NavigationTab.FOCUS },
+                    icon = { Icon(Icons.Default.Timer, contentDescription = "Focus") },
+                    label = { Text("Focus") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                )
+                NavigationBarItem(
+                    selected = selectedTab == NavigationTab.HABITS,
+                    onClick = { selectedTab = NavigationTab.HABITS },
+                    icon = { Icon(Icons.Default.Bedtime, contentDescription = "Sleep & Habits") },
+                    label = { Text("Habits") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                )
+                NavigationBarItem(
                     selected = selectedTab == NavigationTab.STATS,
                     onClick = { selectedTab = NavigationTab.STATS },
                     icon = { Icon(Icons.Default.BarChart, contentDescription = "Stats") },
@@ -247,23 +353,24 @@ fun ProductivityAutopilotApp(
     ) { innerPadding ->
         Box(modifier = Modifier.padding(innerPadding)) {
             when (selectedTab) {
-                NavigationTab.HOME -> HomeScreen(
-                    tasks = tasks,
-                    todaysFocusMinutes = todaysFocusMinutes,
-                    todaysSessionsCount = todaysSessionsCount,
-                    weekFocusMinutes = weekFocusMinutes,
-                    recommendation = autopilotRecommendation,
-                    onStartFocus = { showTaskSelection = true },
-                    onNavigateToTasks = { selectedTab = NavigationTab.TASKS },
-                    onTaskClick = { task ->
-                        focusViewModel.startFocus(task)
-                    },
-                    onStartFocusForTask = { task ->
-                        focusViewModel.startFocus(task)
-                    }
-                )
+                NavigationTab.HOME -> {
+                    HomeScreen(
+                        tasks = tasks,
+                        todaysFocusMinutes = todaysFocusMinutes,
+                        todaysSessionsCount = todaysSessionsCount,
+                        weekFocusMinutes = weekFocusMinutes,
+                        recommendation = autopilotRecommendation,
+                        onStartFocus = { showTaskSelection = true },
+                        onNavigateToTasks = { selectedTab = NavigationTab.TASKS },
+                        onTaskClick = { task ->
+                            focusViewModel.startFocus(context, task)
+                        },
+                        onStartFocusForTask = { task ->
+                            focusViewModel.startFocus(context, task)
+                        }
+                    )
+                }
                 NavigationTab.TASKS -> {
-                    val context = LocalContext.current
                     TasksScreen(
                         tasks = tasks,
                         onToggleTaskComplete = { taskId ->
@@ -276,7 +383,7 @@ fun ProductivityAutopilotApp(
                             focusViewModel.updateTask(updatedTask)
                         },
                         onStartFocusForTask = { task ->
-                            focusViewModel.startFocus(task)
+                            focusViewModel.startFocus(context, task)
                         },
                         onDeleteTask = { task ->
                             focusViewModel.deleteTask(task, context) { errorMsg ->
@@ -284,6 +391,70 @@ fun ProductivityAutopilotApp(
                                     Toast.makeText(context, errorMsg, Toast.LENGTH_SHORT).show()
                                 }
                             }
+                        }
+                    )
+                }
+                NavigationTab.FOCUS -> {
+                    FocusScreen(
+                        timerState = timerState,
+                        remainingSeconds = remainingSeconds,
+                        totalSeconds = totalSeconds,
+                        isStopwatchMode = isStopwatchMode,
+                        standaloneSessions = standaloneSessions,
+                        onModeChange = { isStopwatch ->
+                            focusViewModel.setFocusMode(isStopwatch, context)
+                        },
+                        onStartFocus = { durationMinutes ->
+                            focusViewModel.startStandalonePomodoro(context, durationMinutes)
+                        },
+                        onStartStopwatch = {
+                            focusViewModel.startStopwatch(context)
+                        },
+                        onPause = {
+                            focusViewModel.pauseTimer(context)
+                        },
+                        onResume = {
+                            focusViewModel.resumeTimer(context)
+                        },
+                        onReset = {
+                            focusViewModel.resetFocusState(context)
+                        },
+                        onCancel = {
+                            focusViewModel.cancelActiveSession(context)
+                        },
+                        onEndStopwatch = {
+                            focusViewModel.endStopwatch(context)
+                        },
+                        onSaveProgress = {
+                            focusViewModel.saveTimerProgress(context)
+                        },
+                        onEditSession = { session ->
+                            focusViewModel.updateSession(session)
+                        },
+                        onDeleteSession = { session ->
+                            focusViewModel.deleteSession(session)
+                        }
+                    )
+                }
+                NavigationTab.HABITS -> {
+                    HabitsScreen(
+                        habits = habits,
+                        habitCompletions = habitCompletions,
+                        weeklySleepRecords = weeklySleepRecords,
+                        onToggleHabitCompletion = { habitId, date, currentStatus ->
+                            habitsViewModel.toggleHabitCompletion(habitId, date, currentStatus)
+                        },
+                        onAddHabit = { name ->
+                            habitsViewModel.addHabit(name)
+                        },
+                        onUpdateHabit = { habit, newName ->
+                            habitsViewModel.updateHabit(habit, newName)
+                        },
+                        onDeleteHabit = { habit ->
+                            habitsViewModel.deleteHabit(habit)
+                        },
+                        onEditSleepClick = {
+                            editSleepForDate = todayStr
                         }
                     )
                 }
@@ -296,17 +467,23 @@ fun ProductivityAutopilotApp(
                     bestProductivityTime = bestProductivityTime,
                     mostProductiveDay = mostProductiveDay,
                     subjectBreakdowns = subjectBreakdowns,
+                    subjectDetailedBreakdowns = subjectDetailedBreakdowns,
                     estimationAccuracy = estimationAccuracy,
                     completedTasksCount = tasks.count { it.isCompleted },
                     totalTasksCount = tasks.size
                 )
                 NavigationTab.SETTINGS -> {
-                    val context = LocalContext.current
                     SettingsScreen(
                         currentTheme = currentTheme,
                         onThemeChanged = onThemeChanged,
                         onExportData = { onResult ->
                             focusViewModel.exportSessions(context, onResult)
+                        },
+                        onBackupData = {
+                            backupLauncher.launch("productivity_autopilot_backup_${LocalDate.now()}.json")
+                        },
+                        onRestoreData = {
+                            restoreLauncher.launch(arrayOf("application/json", "*/*"))
                         },
                         onClearData = { onCleared ->
                             focusViewModel.clearAllData(context, onCleared)
@@ -323,12 +500,55 @@ fun ProductivityAutopilotApp(
             onDismiss = { showTaskSelection = false },
             onTaskSelected = { task ->
                 showTaskSelection = false
-                focusViewModel.startFocus(task)
+                focusViewModel.startFocus(context, task)
+            },
+            onStartStandalonePomodoro = {
+                showTaskSelection = false
+                focusViewModel.startStandalonePomodoro(context, 25)
+            }
+        )
+    }
+
+    // Daily Sleep Check-In Popup (Triggered once per calendar date)
+    if (showDailySleepPopup) {
+        val todayRecord = weeklySleepRecords[todayStr]
+        DailySleepCheckInDialog(
+            initialDurationHours = todayRecord?.durationHours ?: 7.5f,
+            initialRecoveryRating = todayRecord?.recoveryRating ?: 8,
+            dateString = todayStr,
+            onDismiss = {
+                showDailySleepPopup = false
+            },
+            onSave = { durationHours, recoveryRating ->
+                habitsViewModel.saveSleepRecord(todayStr, durationHours, recoveryRating)
+                settingsManager.lastSleepPromptDate = todayStr
+                showDailySleepPopup = false
+            }
+        )
+    }
+
+    // Edit Sleep Record Dialog
+    if (editSleepForDate != null) {
+        val targetDate = editSleepForDate!!
+        val record = weeklySleepRecords[targetDate]
+        DailySleepCheckInDialog(
+            initialDurationHours = record?.durationHours ?: 7.5f,
+            initialRecoveryRating = record?.recoveryRating ?: 8,
+            dateString = targetDate,
+            onDismiss = {
+                editSleepForDate = null
+            },
+            onSave = { durationHours, recoveryRating ->
+                habitsViewModel.saveSleepRecord(targetDate, durationHours, recoveryRating)
+                if (targetDate == todayStr) {
+                    settingsManager.lastSleepPromptDate = todayStr
+                }
+                editSleepForDate = null
             }
         )
     }
 }
 
 enum class NavigationTab {
-    HOME, TASKS, STATS, SETTINGS
+    HOME, TASKS, FOCUS, HABITS, STATS, SETTINGS
 }

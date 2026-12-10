@@ -48,18 +48,29 @@ fun TasksScreen(
     var taskToDelete by remember { mutableStateOf<Task?>(null) }
     var selectedTaskForContext by remember { mutableStateOf<Task?>(null) }
 
-    // Efficient memoization of filtered tasks list to avoid recalculation on scroll recompositions
+    // Efficient memoization of filtered tasks list; completed tasks auto-hide after 24 hours
     val filteredTasks = remember(tasks, selectedFilter) {
+        val now = System.currentTimeMillis()
+        val twentyFourHoursMillis = 24 * 3600 * 1000L
+
         when (selectedFilter) {
-            TaskFilter.ALL -> tasks
+            TaskFilter.ALL -> tasks.filter { task ->
+                !task.isCompleted || (task.completedAt == null || (now - task.completedAt) < twentyFourHoursMillis)
+            }
             TaskFilter.ACTIVE -> tasks.filter { !it.isCompleted }
-            TaskFilter.DONE -> tasks.filter { it.isCompleted }
+            TaskFilter.DONE -> tasks.filter { task ->
+                task.isCompleted && (task.completedAt == null || (now - task.completedAt) < twentyFourHoursMillis)
+            }
         }
     }
 
-    val totalCount = remember(tasks) { tasks.size }
+    val visibleDoneCount = remember(tasks) {
+        val now = System.currentTimeMillis()
+        val twentyFourHoursMillis = 24 * 3600 * 1000L
+        tasks.count { it.isCompleted && (it.completedAt == null || (now - it.completedAt) < twentyFourHoursMillis) }
+    }
+    val totalCount = remember(tasks) { tasks.count { !it.isCompleted } + visibleDoneCount }
     val activeCount = remember(tasks) { tasks.count { !it.isCompleted } }
-    val doneCount = remember(tasks) { tasks.count { it.isCompleted } }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -119,7 +130,7 @@ fun TasksScreen(
                 FilterChip(
                     selected = selectedFilter == TaskFilter.DONE,
                     onClick = { selectedFilter = TaskFilter.DONE },
-                    label = { Text("Done ($doneCount)") },
+                    label = { Text("Done ($visibleDoneCount)") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                         selectedLabelColor = MaterialTheme.colorScheme.primary
@@ -654,7 +665,8 @@ fun TaskFormDialog(
                             priority = selectedPriority,
                             deadline = deadlineDisplay,
                             estimatedMinutes = parsedDuration!!,
-                            isCompleted = taskToEdit?.isCompleted ?: false
+                            isCompleted = taskToEdit?.isCompleted ?: false,
+                            completedAt = taskToEdit?.completedAt
                         )
                         onSave(task)
                     }

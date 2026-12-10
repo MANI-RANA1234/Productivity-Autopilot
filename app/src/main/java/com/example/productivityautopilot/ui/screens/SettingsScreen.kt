@@ -2,6 +2,7 @@ package com.example.productivityautopilot.ui.screens
 
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,6 +14,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -20,13 +23,27 @@ import androidx.compose.ui.unit.dp
 import com.example.productivityautopilot.notification.AppTheme
 import com.example.productivityautopilot.notification.NotificationHelper
 import com.example.productivityautopilot.notification.SettingsManager
+import com.example.productivityautopilot.ui.theme.*
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+data class ThemePreviewItem(
+    val theme: AppTheme,
+    val name: String,
+    val bg: Color,
+    val surface: Color,
+    val primary: Color
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    currentTheme: AppTheme = AppTheme.MIDNIGHT,
+    currentTheme: AppTheme = AppTheme.SYSTEM_DEFAULT,
     onThemeChanged: (AppTheme) -> Unit = {},
     onExportData: ((String) -> Unit) -> Unit = {},
+    onBackupData: () -> Unit = {},
+    onRestoreData: () -> Unit = {},
     onClearData: (() -> Unit) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -41,6 +58,7 @@ fun SettingsScreen(
     var reminderMinute by remember { mutableIntStateOf(settingsManager.reminderMinute) }
 
     var showClearDataDialog by remember { mutableStateOf(false) }
+    var showRestoreConfirmDialog by remember { mutableStateOf(false) }
     var showTimePickerDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
 
@@ -48,10 +66,32 @@ fun SettingsScreen(
     val reminderTimeFormatted = formatTimeStr(reminderHour, reminderMinute)
 
     val themeLabel = when (currentTheme) {
+        AppTheme.SYSTEM_DEFAULT -> "System Default"
         AppTheme.MIDNIGHT -> "Midnight (Default)"
+        AppTheme.GRAPHITE -> "Graphite"
+        AppTheme.NORD -> "Nord"
+        AppTheme.DUSK -> "Dusk"
+        AppTheme.EMBER -> "Ember"
+        AppTheme.SAGE -> "Sage"
         AppTheme.OCEAN -> "Ocean"
         AppTheme.FOREST -> "Forest"
+        AppTheme.SAND -> "Sand"
         AppTheme.LIGHT -> "Light"
+    }
+
+    val lastBackupTimestamp = settingsManager.lastBackupTimestamp
+    val lastBackupFormatted = remember(lastBackupTimestamp) {
+        if (lastBackupTimestamp > 0) {
+            try {
+                val formatter = DateTimeFormatter.ofPattern("MMM d, yyyy, h:mm a")
+                    .withZone(ZoneId.systemDefault())
+                "Last Backup: ${formatter.format(Instant.ofEpochMilli(lastBackupTimestamp))}"
+            } catch (e: Exception) {
+                "Last Backup: Unknown"
+            }
+        } else {
+            "Last Backup: Never"
+        }
     }
 
     Scaffold(
@@ -302,8 +342,8 @@ fun SettingsScreen(
                 }
             }
 
-            // Section: Data & Storage
-            SettingsSectionHeader(title = "Data & Storage")
+            // Section: Data & Backup
+            SettingsSectionHeader(title = "Data & Backup")
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -314,6 +354,40 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // Export Full JSON Backup
+                    Button(
+                        onClick = onBackupData,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                    ) {
+                        Icon(imageVector = Icons.Default.Backup, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Backup Full App Data (JSON)", fontWeight = FontWeight.Bold)
+                    }
+
+                    // Restore Full JSON Backup
+                    OutlinedButton(
+                        onClick = { showRestoreConfirmDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                    ) {
+                        Icon(imageVector = Icons.Default.Restore, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Restore App Data from Backup", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    }
+
+                    Text(
+                        text = lastBackupFormatted,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp)
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                    // Export CSV Sessions
                     OutlinedButton(
                         onClick = {
                             onExportData { message ->
@@ -329,6 +403,7 @@ fun SettingsScreen(
                         Text(text = "Export Session Data (CSV)")
                     }
 
+                    // Clear All Data
                     Button(
                         onClick = { showClearDataDialog = true },
                         modifier = Modifier.fillMaxWidth(),
@@ -362,11 +437,18 @@ fun SettingsScreen(
     }
 
     if (showThemeDialog) {
-        val themeOptions = listOf(
-            AppTheme.MIDNIGHT to "Midnight (Dark Charcoal & Cyan)",
-            AppTheme.OCEAN to "Ocean (Dark Navy & Sky Blue)",
-            AppTheme.FOREST to "Forest (Deep Green & Emerald)",
-            AppTheme.LIGHT to "Light (Clean Material 3)"
+        val themePreviews = listOf(
+            ThemePreviewItem(AppTheme.SYSTEM_DEFAULT, "System Default", Color(0xFF17191D), Color(0xFF22262C), Color(0xFF00E5FF)),
+            ThemePreviewItem(AppTheme.MIDNIGHT, "Midnight", MidnightBackground, MidnightSurface, MidnightPrimary),
+            ThemePreviewItem(AppTheme.GRAPHITE, "Graphite", GraphiteBackground, GraphiteSurface, GraphitePrimary),
+            ThemePreviewItem(AppTheme.NORD, "Nord", NordBackground, NordSurface, NordPrimary),
+            ThemePreviewItem(AppTheme.DUSK, "Dusk", DuskBackground, DuskSurface, DuskPrimary),
+            ThemePreviewItem(AppTheme.EMBER, "Ember", EmberBackground, EmberSurface, EmberPrimary),
+            ThemePreviewItem(AppTheme.SAGE, "Sage", SageBackground, SageSurface, SagePrimary),
+            ThemePreviewItem(AppTheme.OCEAN, "Ocean", OceanBackground, OceanSurface, OceanPrimary),
+            ThemePreviewItem(AppTheme.FOREST, "Forest", ForestBackground, ForestSurface, ForestPrimary),
+            ThemePreviewItem(AppTheme.SAND, "Sand", SandBackground, SandSurface, SandPrimary),
+            ThemePreviewItem(AppTheme.LIGHT, "Light", LightBackground, LightSurface, LightPrimary)
         )
 
         AlertDialog(
@@ -380,44 +462,75 @@ fun SettingsScreen(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    themeOptions.forEach { (themeOption, label) ->
-                        val isSelected = currentTheme == themeOption
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    settingsManager.appTheme = themeOption
-                                    onThemeChanged(themeOption)
-                                    showThemeDialog = false
-                                },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceVariant
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    themePreviews.chunked(2).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onBackground
-                                )
-                                RadioButton(
-                                    selected = isSelected,
-                                    onClick = {
-                                        settingsManager.appTheme = themeOption
-                                        onThemeChanged(themeOption)
-                                        showThemeDialog = false
-                                    },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = MaterialTheme.colorScheme.primary
+                            rowItems.forEach { item ->
+                                val isSelected = currentTheme == item.theme
+                                Card(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable {
+                                            settingsManager.appTheme = item.theme
+                                            onThemeChanged(item.theme)
+                                            showThemeDialog = false
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = CardDefaults.cardColors(containerColor = item.surface),
+                                    border = BorderStroke(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) item.primary else MaterialTheme.colorScheme.outline
                                     )
-                                )
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = item.name,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (item.bg == LightBackground || item.bg == SandBackground) Color(0xFF0F172A) else Color.White
+                                            )
+                                            if (isSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Default.CheckCircle,
+                                                    contentDescription = "Selected",
+                                                    tint = item.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(16.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                        ) {
+                                            Box(modifier = Modifier.weight(1f).fillMaxHeight().background(item.bg))
+                                            Box(modifier = Modifier.weight(1f).fillMaxHeight().background(item.surface))
+                                            Box(modifier = Modifier.weight(1f).fillMaxHeight().background(item.primary))
+                                        }
+                                    }
+                                }
+                            }
+                            if (rowItems.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -426,6 +539,38 @@ fun SettingsScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { showThemeDialog = false }) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
+    }
+
+    if (showRestoreConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestoreConfirmDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text("Restore Backup?", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
+            },
+            text = {
+                Text(
+                    "This will replace your current tasks, sessions, habits, sleep records, and settings with the selected backup file. This action cannot be undone.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestoreConfirmDialog = false
+                        onRestoreData()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) {
+                    Text("Select Backup File", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestoreConfirmDialog = false }) {
                     Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

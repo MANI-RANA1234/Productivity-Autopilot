@@ -8,7 +8,8 @@ data class Task(
     val priority: Priority,
     val estimatedMinutes: Int,
     val deadline: String = "",
-    val isCompleted: Boolean = false
+    val isCompleted: Boolean = false,
+    val completedAt: Long? = null
 )
 
 enum class Priority {

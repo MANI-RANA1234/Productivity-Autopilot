@@ -11,10 +11,15 @@ import com.example.productivityautopilot.data.autopilot.AutopilotRecommendationE
 import com.example.productivityautopilot.data.database.ProductivityDatabase
 import com.example.productivityautopilot.data.export.CsvExporter
 import com.example.productivityautopilot.model.FocusSession
+import com.example.productivityautopilot.model.Priority
 import com.example.productivityautopilot.model.Task
+import com.example.productivityautopilot.notification.FocusAlarmManager
+import com.example.productivityautopilot.notification.FocusAlarmSoundManager
 import com.example.productivityautopilot.notification.NotificationHelper
+import com.example.productivityautopilot.notification.SettingsManager
 import com.example.productivityautopilot.repository.FocusSessionRepository
 import com.example.productivityautopilot.repository.TaskRepository
+import com.example.productivityautopilot.util.WeeklyDateUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -27,6 +32,7 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.Calendar
 import kotlin.math.abs
@@ -54,6 +60,20 @@ data class SubjectBreakdown(
     val sessionCount: Int
 )
 
+data class ActivityBreakdown(
+    val title: String,
+    val totalMinutes: Int,
+    val sessionCount: Int,
+    val isTask: Boolean
+)
+
+data class SubjectDetailedBreakdown(
+    val subject: String,
+    val totalMinutes: Int,
+    val sessionCount: Int,
+    val activities: List<ActivityBreakdown>
+)
+
 data class EstimationAccuracyData(
     val plannedMinutes: Int,
     val actualMinutes: Int,
@@ -74,6 +94,9 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
     private val _timerState = MutableStateFlow(TimerState.IDLE)
     val timerState: StateFlow<TimerState> = _timerState.asStateFlow()
 
+    private val _isStopwatchMode = MutableStateFlow(false)
+    val isStopwatchMode: StateFlow<Boolean> = _isStopwatchMode.asStateFlow()
+
     private val _totalDurationSeconds = MutableStateFlow(0L)
     val totalDurationSeconds: StateFlow<Long> = _totalDurationSeconds.asStateFlow()
 
@@ -84,6 +107,8 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
     val draftSession: StateFlow<FocusSession?> = _draftSession.asStateFlow()
 
     var sessionStartTime: Long = 0L
+        private set
+    var targetEndTimeMillis: Long = 0L
         private set
 
     private var timerJob: Job? = null
@@ -108,6 +133,16 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    val standaloneSessions: StateFlow<List<FocusSession>> = sessions.map { sessionList ->
+        sessionList.filter { it.taskId == "STANDALONE_POMODORO" || it.activityTitle != null }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Weekly Filtered Sessions Stream (Sunday 00:00:00 to Saturday 23:59:59)
+    val weeklySessions: Flow<List<FocusSession>> = sessions.map { sessionList ->
+        val (start, end) = WeeklyDateUtils.getCurrentWeekBounds()
+        sessionList.filter { it.completedAt in start until end }
+    }
+
     val todaysFocusMinutes: StateFlow<Int> = sessions.map { sessionList ->
         val startOfDay = getStartOfTodayMillis()
         sessionList.filter { it.completedAt >= startOfDay }
@@ -119,30 +154,25 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         sessionList.count { it.completedAt >= startOfDay }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val weekFocusMinutes: StateFlow<Int> = sessions.map { sessionList ->
-        val startOfWeek = getStartOfWeekMillis()
-        sessionList.filter { it.completedAt >= startOfWeek }
-            .sumOf { it.actualDurationMinutes }
+    val weekFocusMinutes: StateFlow<Int> = weeklySessions.map { sessionList ->
+        sessionList.sumOf { it.actualDurationMinutes }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val weekSessionsCount: StateFlow<Int> = sessions.map { sessionList ->
-        val startOfWeek = getStartOfWeekMillis()
-        sessionList.count { it.completedAt >= startOfWeek }
+    val weekSessionsCount: StateFlow<Int> = weeklySessions.map { sessionList ->
+        sessionList.size
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val averageSessionMinutes: StateFlow<Int> = sessions.map { sessionList ->
+    val averageSessionMinutes: StateFlow<Int> = weeklySessions.map { sessionList ->
         if (sessionList.isEmpty()) 0
         else (sessionList.sumOf { it.actualDurationMinutes } / sessionList.size)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val weeklyDailyFocus: StateFlow<List<DayFocus>> = sessions.map { sessionList ->
+    val weeklyDailyFocus: StateFlow<List<DayFocus>> = weeklySessions.map { sessionList ->
         val zone = ZoneId.systemDefault()
-        val now = LocalDate.now()
-        val monday = now.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        val weekDates = WeeklyDateUtils.getCurrentWeekDates()
+        val today = LocalDate.now()
 
-        val days = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-        days.mapIndexed { index, dayName ->
-            val targetDate = monday.plusDays(index.toLong())
+        weekDates.map { targetDate ->
             val dayStart = targetDate.atStartOfDay(zone).toInstant().toEpochMilli()
             val dayEnd = targetDate.atTime(LocalTime.MAX).atZone(zone).toInstant().toEpochMilli()
 
@@ -150,15 +180,15 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
                 .sumOf { it.actualDurationMinutes }
 
             DayFocus(
-                dayName = dayName,
+                dayName = targetDate.format(DateTimeFormatter.ofPattern("EEE")),
                 minutes = minutes,
-                isToday = targetDate == now
+                isToday = targetDate == today
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val plannedVsActualData: StateFlow<PlannedVsActualData> = combine(tasks, sessions) { taskList, sessionList ->
-        val taskIdsWithSessions = sessionList.map { it.taskId }.toSet()
+    val plannedVsActualData: StateFlow<PlannedVsActualData> = combine(tasks, weeklySessions) { taskList, sessionList ->
+        val taskIdsWithSessions = sessionList.map { it.taskId }.filter { it != "STANDALONE_POMODORO" }.toSet()
         val focusedTasks = taskList.filter { it.id in taskIdsWithSessions }
 
         val planned = focusedTasks.sumOf { it.estimatedMinutes }
@@ -167,8 +197,8 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         PlannedVsActualData(plannedMinutes = planned, actualMinutes = actual)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlannedVsActualData(0, 0))
 
-    val bestProductivityTime: StateFlow<String> = sessions.map { sessionList ->
-        if (sessionList.isEmpty()) return@map "Not enough data yet"
+    val bestProductivityTime: StateFlow<String> = weeklySessions.map { sessionList ->
+        if (sessionList.isEmpty()) return@map "No data this week"
         val blocks = mapOf(
             "12 AM – 6 AM" to 0..5,
             "6 AM – 9 AM" to 6..8,
@@ -190,31 +220,35 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val best = blockTotals.maxByOrNull { it.value }
-        if (best == null || best.value == 0) "Not enough data yet" else best.key
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Not enough data yet")
+        if (best == null || best.value == 0) "No data this week" else best.key
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "No data this week")
 
-    val mostProductiveDay: StateFlow<String> = sessions.map { sessionList ->
-        if (sessionList.isEmpty()) return@map "Not enough data yet"
+    val mostProductiveDay: StateFlow<String> = weeklySessions.map { sessionList ->
+        if (sessionList.isEmpty()) return@map "No data this week"
         val dayNames = listOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
         val dayTotals = mutableMapOf<String, Int>()
         for (session in sessionList) {
             val cal = Calendar.getInstance().apply { timeInMillis = session.startTime }
             val dayOfWeekIndex = cal.get(Calendar.DAY_OF_WEEK) - 1
-            val dayName = dayNames.getOrElse(dayOfWeekIndex) { "Monday" }
+            val dayName = dayNames.getOrElse(dayOfWeekIndex) { "Sunday" }
             dayTotals[dayName] = (dayTotals[dayName] ?: 0) + session.actualDurationMinutes
         }
         val best = dayTotals.maxByOrNull { it.value }
-        if (best == null || best.value == 0) "Not enough data yet" else best.key
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "Not enough data yet")
+        if (best == null || best.value == 0) "No data this week" else best.key
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "No data this week")
 
-    val subjectBreakdowns: StateFlow<List<SubjectBreakdown>> = combine(tasks, sessions) { taskList, sessionList ->
+    val subjectBreakdowns: StateFlow<List<SubjectBreakdown>> = combine(tasks, weeklySessions) { taskList, sessionList ->
         if (sessionList.isEmpty()) return@combine emptyList()
         val taskMap = taskList.associateBy { it.id }
         val map = mutableMapOf<String, Pair<Int, Int>>()
 
         for (session in sessionList) {
-            val task = taskMap[session.taskId]
-            val subject = task?.subject?.takeIf { it.isNotBlank() } ?: "General"
+            val isStandalone = session.taskId == "STANDALONE_POMODORO"
+            val task = if (!isStandalone) taskMap[session.taskId] else null
+            val subject = session.subject?.takeIf { it.isNotBlank() }
+                ?: task?.subject?.takeIf { it.isNotBlank() }
+                ?: "General"
+
             val current = map[subject] ?: Pair(0, 0)
             map[subject] = Pair(current.first + session.actualDurationMinutes, current.second + 1)
         }
@@ -224,9 +258,54 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         }.sortedByDescending { it.totalMinutes }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val estimationAccuracy: StateFlow<EstimationAccuracyData?> = combine(tasks, sessions) { taskList, sessionList ->
+    val subjectDetailedBreakdowns: StateFlow<List<SubjectDetailedBreakdown>> = combine(tasks, weeklySessions) { taskList, sessionList ->
+        if (sessionList.isEmpty()) return@combine emptyList()
+        val taskMap = taskList.associateBy { it.id }
+
+        val subjectMap = mutableMapOf<String, MutableMap<Pair<String, Boolean>, Pair<Int, Int>>>()
+
+        for (session in sessionList) {
+            val isStandalone = session.taskId == "STANDALONE_POMODORO"
+            val task = if (!isStandalone) taskMap[session.taskId] else null
+            val subject = session.subject?.takeIf { it.isNotBlank() }
+                ?: task?.subject?.takeIf { it.isNotBlank() }
+                ?: "General"
+
+            val activityTitle = if (isStandalone) {
+                session.activityTitle?.takeIf { it.isNotBlank() } ?: "Quick Focus (Pomodoro)"
+            } else {
+                task?.title ?: session.activityTitle ?: "Focus Task"
+            }
+            val isTask = !isStandalone && task != null
+
+            val actMap = subjectMap.getOrPut(subject) { mutableMapOf() }
+            val key = Pair(activityTitle, isTask)
+            val current = actMap[key] ?: Pair(0, 0)
+            actMap[key] = Pair(current.first + session.actualDurationMinutes, current.second + 1)
+        }
+
+        subjectMap.map { (subj, actMap) ->
+            val activities = actMap.map { (key, data) ->
+                ActivityBreakdown(
+                    title = key.first,
+                    totalMinutes = data.first,
+                    sessionCount = data.second,
+                    isTask = key.second
+                )
+            }.sortedByDescending { it.totalMinutes }
+
+            SubjectDetailedBreakdown(
+                subject = subj,
+                totalMinutes = activities.sumOf { it.totalMinutes },
+                sessionCount = activities.sumOf { it.sessionCount },
+                activities = activities
+            )
+        }.sortedByDescending { it.totalMinutes }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val estimationAccuracy: StateFlow<EstimationAccuracyData?> = combine(tasks, weeklySessions) { taskList, sessionList ->
         if (sessionList.isEmpty()) return@combine null
-        val taskIdsWithSessions = sessionList.map { it.taskId }.toSet()
+        val taskIdsWithSessions = sessionList.map { it.taskId }.filter { it != "STANDALONE_POMODORO" }.toSet()
         val focusedTasks = taskList.filter { it.id in taskIdsWithSessions }
 
         val planned = focusedTasks.sumOf { it.estimatedMinutes }
@@ -249,6 +328,89 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
     val autopilotRecommendation: StateFlow<AutopilotRecommendation?> = combine(tasks, sessions) { taskList, sessionList ->
         AutopilotRecommendationEngine().recommend(taskList, sessionList, defaultFocusDurationMinutes = 25)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    fun checkPendingCompletionState(context: Context) {
+        val settings = SettingsManager(context)
+
+        // 1. Check if alarm ringtone is playing or pending completion exists
+        if (settings.pendingSessionStatus == "AWAITING_LOG") {
+            val session = FocusSession(
+                id = if (settings.pendingSessionId.isNotBlank()) settings.pendingSessionId else System.currentTimeMillis().toString(),
+                taskId = settings.pendingTaskId,
+                startTime = settings.pendingStartTime,
+                endTime = settings.pendingEndTime,
+                actualDurationMinutes = settings.pendingActualMinutes,
+                estimatedDurationMinutes = settings.pendingEstimatedMinutes,
+                completedAt = settings.pendingCompletedAt,
+                activityTitle = settings.pendingActivityTitle.takeIf { it.isNotBlank() },
+                subject = settings.pendingSubject.takeIf { it.isNotBlank() },
+                notes = settings.pendingNotes.takeIf { it.isNotBlank() }
+            )
+            _draftSession.value = session
+            _timerState.value = TimerState.COMPLETED
+            return
+        }
+
+        // 2. Monotonic timestamp check for running / paused timers across process death
+        val savedState = settings.timerStateSaved
+        val targetEndTime = settings.timerTargetEndTimeMillis
+        val totalSecs = settings.timerTotalDurationSeconds
+        val now = System.currentTimeMillis()
+
+        when (savedState) {
+            "RUNNING" -> {
+                val diffSecs = (targetEndTime - now) / 1000L
+                if (diffSecs <= 0) {
+                    val totalMins = (totalSecs / 60).toInt().coerceAtLeast(1)
+                    val startTime = if (targetEndTime > 0) targetEndTime - (totalSecs * 1000L) else now - (totalSecs * 1000L)
+
+                    settings.pendingSessionStatus = "AWAITING_LOG"
+                    settings.pendingSessionId = now.toString()
+                    settings.pendingTaskId = settings.timerTaskIdSaved ?: "STANDALONE_POMODORO"
+                    settings.pendingStartTime = startTime
+                    settings.pendingEndTime = now
+                    settings.pendingActualMinutes = totalMins
+                    settings.pendingEstimatedMinutes = totalMins
+                    settings.pendingCompletedAt = now
+                    settings.timerStateSaved = "COMPLETED_AWAITING_LOG"
+
+                    val session = FocusSession(
+                        id = now.toString(),
+                        taskId = settings.pendingTaskId,
+                        startTime = startTime,
+                        endTime = now,
+                        actualDurationMinutes = totalMins,
+                        estimatedDurationMinutes = totalMins,
+                        completedAt = now,
+                        activityTitle = if (settings.pendingTaskId == "STANDALONE_POMODORO") "Quick Focus (Pomodoro)" else null
+                    )
+                    _draftSession.value = session
+                    _timerState.value = TimerState.COMPLETED
+                } else {
+                    _totalDurationSeconds.value = totalSecs
+                    _remainingSeconds.value = diffSecs
+                    targetEndTimeMillis = targetEndTime
+                    sessionStartTime = targetEndTime - (totalSecs * 1000L)
+                    _timerState.value = TimerState.RUNNING
+                    startTimerJob(context)
+                }
+            }
+            "STOPWATCH_RUNNING" -> {
+                val startMillis = if (targetEndTime > 0) targetEndTime else now
+                sessionStartTime = startMillis
+                _isStopwatchMode.value = true
+                val elapsedSecs = (now - startMillis) / 1000L
+                _remainingSeconds.value = elapsedSecs
+                _timerState.value = TimerState.RUNNING
+                startStopwatchJob()
+            }
+            "PAUSED" -> {
+                _totalDurationSeconds.value = totalSecs
+                _remainingSeconds.value = settings.timerRemainingSecondsSaved
+                _timerState.value = TimerState.PAUSED
+            }
+        }
+    }
 
     fun exportSessions(context: Context, onResult: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -305,7 +467,7 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
                 NotificationHelper.cancelDailyReminder(context)
 
                 withContext(Dispatchers.Main) {
-                    resetFocusState()
+                    resetFocusState(context)
                     onCleared()
                 }
             } catch (e: Exception) {
@@ -341,32 +503,227 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startFocus(task: Task, durationMinutes: Int = if (task.estimatedMinutes > 0) task.estimatedMinutes else 25) {
-        if (_timerState.value == TimerState.RUNNING || _timerState.value == TimerState.PAUSED) return
+    fun updateSession(session: FocusSession) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sessionRepository.insertSession(session)
+            } catch (e: Exception) {
+                // Ignore DB error
+            }
+        }
+    }
 
+    fun deleteSession(session: FocusSession) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sessionRepository.deleteSession(session)
+            } catch (e: Exception) {
+                // Ignore DB error
+            }
+        }
+    }
+
+    fun setFocusMode(isStopwatch: Boolean, context: Context) {
+        if (_timerState.value == TimerState.RUNNING || _timerState.value == TimerState.PAUSED) return
+        _isStopwatchMode.value = isStopwatch
+        resetFocusState(context)
+    }
+
+    fun startFocus(context: Context, task: Task, durationMinutes: Int = if (task.estimatedMinutes > 0) task.estimatedMinutes else 25) {
+        if (_timerState.value == TimerState.RUNNING || _timerState.value == TimerState.PAUSED || _draftSession.value != null) return
+
+        _isStopwatchMode.value = false
         _selectedTask.value = task
         val totalSecs = durationMinutes * 60L
         _totalDurationSeconds.value = totalSecs
         _remainingSeconds.value = totalSecs
         sessionStartTime = System.currentTimeMillis()
+        targetEndTimeMillis = sessionStartTime + (totalSecs * 1000L)
         _timerState.value = TimerState.RUNNING
-        startTimerJob()
+
+        val settings = SettingsManager(context)
+        settings.timerStateSaved = "RUNNING"
+        settings.timerTargetEndTimeMillis = targetEndTimeMillis
+        settings.timerTotalDurationSeconds = totalSecs
+        settings.timerTaskIdSaved = task.id
+
+        FocusAlarmManager.scheduleCompletionAlarm(context, targetEndTimeMillis)
+        startTimerJob(context)
     }
 
-    private fun startTimerJob() {
+    fun startStandalonePomodoro(context: Context, durationMinutes: Int = 25) {
+        if (_timerState.value == TimerState.RUNNING || _timerState.value == TimerState.PAUSED || _draftSession.value != null) return
+
+        _isStopwatchMode.value = false
+        val standaloneTask = Task(
+            id = "STANDALONE_POMODORO",
+            title = "Quick Focus (Pomodoro)",
+            description = "Standalone Pomodoro Session",
+            subject = "General",
+            priority = Priority.MEDIUM,
+            estimatedMinutes = durationMinutes,
+            deadline = "Today",
+            isCompleted = false
+        )
+
+        _selectedTask.value = standaloneTask
+        val totalSecs = durationMinutes * 60L
+        _totalDurationSeconds.value = totalSecs
+        _remainingSeconds.value = totalSecs
+        sessionStartTime = System.currentTimeMillis()
+        targetEndTimeMillis = sessionStartTime + (totalSecs * 1000L)
+        _timerState.value = TimerState.RUNNING
+
+        val settings = SettingsManager(context)
+        settings.timerStateSaved = "RUNNING"
+        settings.timerTargetEndTimeMillis = targetEndTimeMillis
+        settings.timerTotalDurationSeconds = totalSecs
+        settings.timerTaskIdSaved = "STANDALONE_POMODORO"
+
+        FocusAlarmManager.scheduleCompletionAlarm(context, targetEndTimeMillis)
+        startTimerJob(context)
+    }
+
+    fun startStopwatch(context: Context) {
+        if (_timerState.value == TimerState.RUNNING || _timerState.value == TimerState.PAUSED || _draftSession.value != null) return
+
+        _isStopwatchMode.value = true
+        val standaloneTask = Task(
+            id = "STANDALONE_POMODORO",
+            title = "Quick Focus (Stopwatch)",
+            description = "Standalone Stopwatch Session",
+            subject = "General",
+            priority = Priority.MEDIUM,
+            estimatedMinutes = 0,
+            deadline = "Today",
+            isCompleted = false
+        )
+
+        _selectedTask.value = standaloneTask
+        _totalDurationSeconds.value = 0L
+        _remainingSeconds.value = 0L
+        sessionStartTime = System.currentTimeMillis()
+        _timerState.value = TimerState.RUNNING
+
+        val settings = SettingsManager(context)
+        settings.timerStateSaved = "STOPWATCH_RUNNING"
+        settings.timerTargetEndTimeMillis = sessionStartTime
+
+        startStopwatchJob()
+    }
+
+    private fun startStopwatchJob() {
+        timerJob?.cancel()
+        timerJob = viewModelScope.launch {
+            val startMillis = sessionStartTime
+            while (isActive && _timerState.value == TimerState.RUNNING && _isStopwatchMode.value) {
+                val now = System.currentTimeMillis()
+                val elapsedSecs = (now - startMillis) / 1000L
+                _remainingSeconds.value = elapsedSecs
+                delay(500L)
+            }
+        }
+    }
+
+    fun endStopwatch(context: Context) {
+        if (!_isStopwatchMode.value) return
+        timerJob?.cancel()
+        val elapsedSecs = _remainingSeconds.value.coerceAtLeast(1L)
+        val actualMinutes = ((elapsedSecs + 30) / 60).toInt().coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+
+        val settings = SettingsManager(context)
+        settings.pendingSessionStatus = "AWAITING_LOG"
+        settings.pendingSessionId = now.toString()
+        settings.pendingTaskId = "STANDALONE_POMODORO"
+        settings.pendingStartTime = sessionStartTime
+        settings.pendingEndTime = now
+        settings.pendingActualMinutes = actualMinutes
+        settings.pendingEstimatedMinutes = actualMinutes
+        settings.pendingCompletedAt = now
+        settings.pendingActivityTitle = "Quick Focus (Stopwatch)"
+        settings.pendingSubject = "General"
+        settings.timerStateSaved = "COMPLETED_AWAITING_LOG"
+
+        _draftSession.value = FocusSession(
+            id = now.toString(),
+            taskId = "STANDALONE_POMODORO",
+            startTime = sessionStartTime,
+            endTime = now,
+            actualDurationMinutes = actualMinutes,
+            estimatedDurationMinutes = actualMinutes,
+            completedAt = now,
+            activityTitle = "Quick Focus (Stopwatch)",
+            subject = "General",
+            sessionType = "STOPWATCH"
+        )
+        _timerState.value = TimerState.COMPLETED
+    }
+
+    fun saveTimerProgress(context: Context) {
+        if (_timerState.value != TimerState.PAUSED) return
+        timerJob?.cancel()
+        FocusAlarmManager.cancelCompletionAlarm(context)
+
+        val totalEstSecs = _totalDurationSeconds.value
+        val remainingSecs = _remainingSeconds.value
+        val elapsedSecs = (totalEstSecs - remainingSecs).coerceAtLeast(1L)
+        val actualMinutes = ((elapsedSecs + 30) / 60).toInt().coerceAtLeast(1)
+        val estMinutes = (totalEstSecs / 60).toInt().coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+
+        val task = _selectedTask.value ?: Task(
+            id = "STANDALONE_POMODORO",
+            title = "Quick Focus (Pomodoro)",
+            description = "Partial Session",
+            subject = "General",
+            priority = Priority.MEDIUM,
+            estimatedMinutes = estMinutes,
+            deadline = "Today"
+        )
+
+        val settings = SettingsManager(context)
+        settings.pendingSessionStatus = "AWAITING_LOG"
+        settings.pendingSessionId = now.toString()
+        settings.pendingTaskId = task.id
+        settings.pendingStartTime = sessionStartTime
+        settings.pendingEndTime = now
+        settings.pendingActualMinutes = actualMinutes
+        settings.pendingEstimatedMinutes = estMinutes
+        settings.pendingCompletedAt = now
+        settings.pendingActivityTitle = if (task.id == "STANDALONE_POMODORO") "Quick Focus (Pomodoro)" else task.title
+        settings.pendingSubject = if (task.id == "STANDALONE_POMODORO") "General" else task.subject
+        settings.timerStateSaved = "COMPLETED_AWAITING_LOG"
+
+        _draftSession.value = FocusSession(
+            id = now.toString(),
+            taskId = task.id,
+            startTime = sessionStartTime,
+            endTime = now,
+            actualDurationMinutes = actualMinutes,
+            estimatedDurationMinutes = estMinutes,
+            completedAt = now,
+            activityTitle = if (task.id == "STANDALONE_POMODORO") "Quick Focus (Pomodoro)" else task.title,
+            subject = if (task.id == "STANDALONE_POMODORO") "General" else task.subject,
+            sessionType = "PARTIAL"
+        )
+        _timerState.value = TimerState.COMPLETED
+    }
+
+    private fun startTimerJob(context: Context) {
         timerJob?.cancel()
         timerJob = viewModelScope.launch {
             val startTimeMillis = System.currentTimeMillis()
             val initialRemaining = _remainingSeconds.value
-            val targetEndTimeMillis = startTimeMillis + (initialRemaining * 1000L)
+            val endMillis = if (targetEndTimeMillis > 0) targetEndTimeMillis else startTimeMillis + (initialRemaining * 1000L)
 
             while (isActive && _timerState.value == TimerState.RUNNING) {
                 val now = System.currentTimeMillis()
-                val diffSecs = (targetEndTimeMillis - now) / 1000L
+                val diffSecs = (endMillis - now) / 1000L
                 if (diffSecs <= 0) {
                     _remainingSeconds.value = 0L
                     _timerState.value = TimerState.COMPLETED
-                    onTimerFinished()
+                    onTimerFinished(context)
                     break
                 } else {
                     _remainingSeconds.value = diffSecs
@@ -376,32 +733,59 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun pauseTimer() {
+    fun pauseTimer(context: Context) {
         if (_timerState.value == TimerState.RUNNING) {
             timerJob?.cancel()
+            FocusAlarmManager.cancelCompletionAlarm(context)
             _timerState.value = TimerState.PAUSED
+
+            val settings = SettingsManager(context)
+            settings.timerStateSaved = "PAUSED"
+            settings.timerRemainingSecondsSaved = _remainingSeconds.value
         }
     }
 
-    fun resumeTimer() {
+    fun resumeTimer(context: Context) {
         if (_timerState.value == TimerState.PAUSED) {
-            _timerState.value = TimerState.RUNNING
-            startTimerJob()
+            if (_isStopwatchMode.value) {
+                val currentElapsed = _remainingSeconds.value
+                sessionStartTime = System.currentTimeMillis() - (currentElapsed * 1000L)
+                _timerState.value = TimerState.RUNNING
+
+                val settings = SettingsManager(context)
+                settings.timerStateSaved = "STOPWATCH_RUNNING"
+                settings.timerTargetEndTimeMillis = sessionStartTime
+
+                startStopwatchJob()
+            } else {
+                val remainingSecs = _remainingSeconds.value
+                sessionStartTime = System.currentTimeMillis()
+                targetEndTimeMillis = sessionStartTime + (remainingSecs * 1000L)
+                _timerState.value = TimerState.RUNNING
+
+                val settings = SettingsManager(context)
+                settings.timerStateSaved = "RUNNING"
+                settings.timerTargetEndTimeMillis = targetEndTimeMillis
+
+                FocusAlarmManager.scheduleCompletionAlarm(context, targetEndTimeMillis)
+                startTimerJob(context)
+            }
         }
     }
 
-    fun stopTimerManually() {
+    fun stopTimerManually(context: Context) {
         if (_timerState.value == TimerState.COMPLETED) return
         timerJob?.cancel()
+        FocusAlarmManager.cancelCompletionAlarm(context)
         _timerState.value = TimerState.COMPLETED
-        prepareDraftSession()
+        onTimerFinished(context)
     }
 
-    private fun onTimerFinished() {
-        prepareDraftSession()
+    private fun onTimerFinished(context: Context) {
+        prepareDraftSession(context)
     }
 
-    private fun prepareDraftSession() {
+    private fun prepareDraftSession(context: Context) {
         val task = _selectedTask.value ?: return
         val endTime = System.currentTimeMillis()
         val totalEstimatedSecs = _totalDurationSeconds.value
@@ -410,29 +794,53 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         val actualMinutes = ((elapsedSecs + 30) / 60).toInt().coerceAtLeast(1)
         val estimatedMinutes = task.estimatedMinutes.takeIf { it > 0 } ?: (totalEstimatedSecs / 60).toInt()
 
+        val settings = SettingsManager(context)
+        settings.pendingSessionStatus = "AWAITING_LOG"
+        settings.pendingSessionId = endTime.toString()
+        settings.pendingTaskId = task.id
+        settings.pendingStartTime = sessionStartTime
+        settings.pendingEndTime = endTime
+        settings.pendingActualMinutes = actualMinutes
+        settings.pendingEstimatedMinutes = estimatedMinutes
+        settings.pendingCompletedAt = endTime
+        settings.pendingActivityTitle = if (task.id == "STANDALONE_POMODORO") "Quick Focus (Pomodoro)" else task.title
+        settings.pendingSubject = if (task.id == "STANDALONE_POMODORO") "General" else task.subject
+        settings.timerStateSaved = "COMPLETED_AWAITING_LOG"
+
         _draftSession.value = FocusSession(
-            id = System.currentTimeMillis().toString(),
+            id = endTime.toString(),
             taskId = task.id,
             startTime = sessionStartTime,
             endTime = endTime,
             actualDurationMinutes = actualMinutes,
             estimatedDurationMinutes = estimatedMinutes,
-            completedAt = endTime
+            completedAt = endTime,
+            activityTitle = if (task.id == "STANDALONE_POMODORO") "Quick Focus (Pomodoro)" else task.title,
+            subject = if (task.id == "STANDALONE_POMODORO") "General" else task.subject
         )
     }
 
-    fun saveDraftSession(onSaved: () -> Unit = {}) {
+    fun saveDraftSession(context: Context, onSaved: () -> Unit = {}) {
         if (isSavingSession) return
         val session = _draftSession.value ?: return
         isSavingSession = true
 
-        val task = tasks.value.find { it.id == session.taskId }
-        val taskTitle = task?.title ?: "Focus Session"
+        val isStandalone = session.taskId == "STANDALONE_POMODORO"
+        val task = if (!isStandalone) tasks.value.find { it.id == session.taskId } else null
+        val taskTitle = if (isStandalone) (session.activityTitle ?: "Quick Focus (Pomodoro)") else (task?.title ?: "Focus Session")
         val durationMins = session.actualDurationMinutes
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 sessionRepository.insertSession(session)
+
+                if (!isStandalone && task != null) {
+                    val updatedTask = task.copy(
+                        isCompleted = true,
+                        completedAt = System.currentTimeMillis()
+                    )
+                    taskRepository.updateTask(updatedTask)
+                }
 
                 NotificationHelper.showSessionCompleteNotification(
                     getApplication(),
@@ -443,8 +851,11 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
                 // Ignore DB error
             } finally {
                 withContext(Dispatchers.Main) {
+                    FocusAlarmSoundManager.stopAlarm()
+                    val settings = SettingsManager(context)
+                    settings.clearPendingSessionState()
                     _draftSession.value = null
-                    resetFocusState()
+                    resetFocusState(context)
                     isSavingSession = false
                     onSaved()
                 }
@@ -452,24 +863,80 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun discardDraftSession(onDiscarded: () -> Unit = {}) {
+    fun saveStandaloneActivity(
+        context: Context,
+        activityTitle: String,
+        subject: String,
+        notes: String,
+        onSaved: () -> Unit = {}
+    ) {
+        if (isSavingSession) return
+        val draft = _draftSession.value ?: return
+        isSavingSession = true
+
+        val updatedSession = draft.copy(
+            activityTitle = activityTitle,
+            subject = subject,
+            notes = notes
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sessionRepository.insertSession(updatedSession)
+                NotificationHelper.showSessionCompleteNotification(
+                    getApplication(),
+                    activityTitle,
+                    updatedSession.actualDurationMinutes
+                )
+            } catch (e: Exception) {
+                // Ignore DB error
+            } finally {
+                withContext(Dispatchers.Main) {
+                    FocusAlarmSoundManager.stopAlarm()
+                    val settings = SettingsManager(context)
+                    settings.clearPendingSessionState()
+                    _draftSession.value = null
+                    resetFocusState(context)
+                    isSavingSession = false
+                    onSaved()
+                }
+            }
+        }
+    }
+
+    fun discardDraftSession(context: Context, onDiscarded: () -> Unit = {}) {
+        FocusAlarmSoundManager.stopAlarm()
+        FocusAlarmManager.cancelCompletionAlarm(context)
+        val settings = SettingsManager(context)
+        settings.clearPendingSessionState()
         _draftSession.value = null
-        resetFocusState()
+        resetFocusState(context)
         onDiscarded()
     }
 
-    fun cancelActiveSession() {
+    fun cancelActiveSession(context: Context) {
         timerJob?.cancel()
+        FocusAlarmSoundManager.stopAlarm()
+        FocusAlarmManager.cancelCompletionAlarm(context)
+        val settings = SettingsManager(context)
+        settings.clearPendingSessionState()
         _draftSession.value = null
-        resetFocusState()
+        resetFocusState(context)
     }
 
-    fun resetFocusState() {
+    fun resetFocusState(context: Context? = null) {
         timerJob?.cancel()
+        context?.let {
+            FocusAlarmManager.cancelCompletionAlarm(it)
+            FocusAlarmSoundManager.stopAlarm()
+            val settings = SettingsManager(it)
+            settings.clearPendingSessionState()
+        }
         _timerState.value = TimerState.IDLE
         _selectedTask.value = null
         _remainingSeconds.value = 0L
         _totalDurationSeconds.value = 0L
+        targetEndTimeMillis = 0L
     }
 
     fun addTask(task: Task) {
@@ -493,12 +960,17 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleTaskComplete(taskId: String) {
+        if (taskId == "STANDALONE_POMODORO") return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val currentTasks = tasks.value
                 val targetTask = currentTasks.find { it.id == taskId }
                 targetTask?.let {
-                    val updated = it.copy(isCompleted = !it.isCompleted)
+                    val newIsCompleted = !it.isCompleted
+                    val updated = it.copy(
+                        isCompleted = newIsCompleted,
+                        completedAt = if (newIsCompleted) System.currentTimeMillis() else null
+                    )
                     taskRepository.updateTask(updated)
                 }
             } catch (e: Exception) {
@@ -509,11 +981,5 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun getStartOfTodayMillis(): Long {
         return LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-    }
-
-    private fun getStartOfWeekMillis(): Long {
-        val now = LocalDate.now()
-        val monday = now.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-        return monday.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
 }

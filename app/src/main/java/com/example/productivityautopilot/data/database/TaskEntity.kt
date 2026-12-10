@@ -28,7 +28,8 @@ fun TaskEntity.toDomainModel(): Task = Task(
     priority = priority,
     estimatedMinutes = estimatedDurationMinutes,
     deadline = deadline,
-    isCompleted = isCompleted
+    isCompleted = isCompleted,
+    completedAt = completedAt
 )
 
 fun Task.toEntity(): TaskEntity = TaskEntity(
@@ -41,5 +42,5 @@ fun Task.toEntity(): TaskEntity = TaskEntity(
     deadline = deadline,
     isCompleted = isCompleted,
     createdAt = System.currentTimeMillis(),
-    completedAt = if (isCompleted) System.currentTimeMillis() else null
+    completedAt = if (isCompleted) (completedAt ?: System.currentTimeMillis()) else null
 )
